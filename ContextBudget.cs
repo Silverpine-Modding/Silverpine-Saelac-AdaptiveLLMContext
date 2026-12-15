@@ -3,12 +3,12 @@
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using System;
-using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 
 namespace SilverpineMods.AdaptiveLLMContext;
 
-internal readonly struct ContextBudgetSnapshot
+internal sealed class ContextBudgetSnapshot
 {
     internal ContextBudgetSnapshot(int maximumContextTokens)
     {
@@ -46,19 +46,24 @@ internal static class ContextBudget
 
     private static ConfigEntry<int> maximumContextTokens = null!;
     private static ManualLogSource log = null!;
-    private static int effectiveMaximumContextTokens =
-        DefaultMaximumContextTokens;
-    private static bool normalizingSetting;
+    private static volatile ContextBudgetSnapshot effective =
+        new(DefaultMaximumContextTokens);
+    private static InferenceServerSetupHandler? localOwner;
+    private static int localMaximum;
+    [ThreadStatic] private static bool updatingSetting;
+    private static SynchronizationContext? mainContext;
+    private static int mainThread;
 
     internal static int ConfiguredMaximumContextTokens =>
         maximumContextTokens.Value;
 
-    internal static ContextBudgetSnapshot Effective =>
-        new(effectiveMaximumContextTokens);
+    internal static ContextBudgetSnapshot Effective => effective;
 
     internal static void Initialize(ConfigFile config, ManualLogSource logger)
     {
         log = logger;
+        mainContext = SynchronizationContext.Current;
+        mainThread = Thread.CurrentThread.ManagedThreadId;
         maximumContextTokens = config.Bind(
             "Context",
             "MaximumContextTokens",
@@ -71,10 +76,9 @@ internal static class ContextBudget
                     MinimumMaximumContextTokens,
                     MaximumMaximumContextTokens)));
 
-        NormalizeStoredSetting();
-        effectiveMaximumContextTokens = maximumContextTokens.Value;
-        maximumContextTokens.SettingChanged += (_, _) =>
-            OnMaximumContextChanged();
+        maximumContextTokens.Value = Normalize(maximumContextTokens.Value);
+        SetEffective(maximumContextTokens.Value);
+        maximumContextTokens.SettingChanged += OnMaximumContextChanged;
     }
 
     internal static bool TrySetMaximumContext(
@@ -93,24 +97,48 @@ internal static class ContextBudget
         }
 
         int normalized = Normalize(requested);
-        maximumContextTokens.Value = normalized;
-        maximumContextTokens.ConfigFile.Save();
+        int previous = maximumContextTokens.Value;
+        if (previous != normalized)
+        {
+            ConfigFile file = maximumContextTokens.ConfigFile;
+            bool autoSave = file.SaveOnConfigSet;
+            updatingSetting = true;
+            try
+            {
+                // Publish the new budget only after one successful write.
+                file.SaveOnConfigSet = false;
+                maximumContextTokens.Value = normalized;
+                file.Save();
+            }
+            catch (Exception error)
+            {
+                maximumContextTokens.Value = previous;
+                log.LogError("Could not save the context limit. " + error);
+                message = "Could not save the context limit. Check the BepInEx log.";
+                return false;
+            }
+            finally
+            {
+                file.SaveOnConfigSet = autoSave;
+                updatingSetting = false;
+            }
+        }
 
-        if (IsLoadedLocalServer())
+        ApplyToGameDefinitions();
+        if (normalized != Effective.MaximumContextTokens)
         {
             message = string.Format(
                 CultureInfo.InvariantCulture,
                 "Saved {0:N0} tokens. Restart Silverpine to resize the " +
-                "local Kobold context; this session remains at {1:N0}.",
+                "local Kobold context. This session remains at {1:N0}.",
                 normalized,
-                effectiveMaximumContextTokens);
+                Effective.MaximumContextTokens);
         }
         else
         {
             message = string.Format(
                 CultureInfo.InvariantCulture,
-                "Applied {0:N0} tokens. New LLM requests use the updated " +
-                "context and pruning budgets.",
+                "Active context is {0:N0} tokens.",
                 normalized);
         }
 
@@ -122,13 +150,16 @@ internal static class ContextBudget
         out ContextBudgetSnapshot budget,
         out string error)
     {
-        if (!int.TryParse(
-                text,
-                NumberStyles.Integer | NumberStyles.AllowThousands,
-                CultureInfo.InvariantCulture,
-                out int requested))
+        // Allow only valid thousands grouping. TryParse alone accepts
+        // repeated and trailing commas, e.g. "4,,096" and "16384,".
+        string value = text?.Trim() ?? "";
+        int comma = value.IndexOf(',');
+        if ((comma >= 0 && (comma < 1 || comma > 2 || value.Length != comma + 4
+                || value.LastIndexOf(',') != comma))
+            || !int.TryParse(value, NumberStyles.AllowThousands,
+                CultureInfo.InvariantCulture, out int requested))
         {
-            budget = default;
+            budget = null!;
             error = "Enter a whole number of tokens.";
             return false;
         }
@@ -136,10 +167,10 @@ internal static class ContextBudget
         if (requested < MinimumMaximumContextTokens
             || requested > MaximumMaximumContextTokens)
         {
-            budget = default;
+            budget = null!;
             error = string.Format(
                 CultureInfo.InvariantCulture,
-                "Allowed range: {0:N0}–{1:N0} tokens.",
+                "Enter {0:N0}–{1:N0} tokens.",
                 MinimumMaximumContextTokens,
                 MaximumMaximumContextTokens);
             return false;
@@ -150,146 +181,127 @@ internal static class ContextBudget
         return true;
     }
 
+    // Local LLM Endpoint customizes this method with a Harmony postfix.
     internal static string GetRuntimeModeDescription()
     {
-        try
-        {
-            InferenceServerSetupHandler? handler =
-                InferenceServerSetupHandler.Instance;
-            if (handler == null || !handler.modelLoaded)
-                return "The value will be active when the inference mode starts.";
-            if (handler.apiMode)
-                return "OpenRouter mode: changes apply to new requests immediately.";
-            if (handler.remoteMode)
-            {
-                return "Remote endpoint mode: changes apply immediately, but " +
-                    "the remote server must support the selected context.";
-            }
-
-            return "Local GPU mode: changing the value requires restarting " +
-                "Silverpine so Kobold can resize its context cache.";
-        }
-        catch
-        {
-            return "The value will be active when the inference mode starts.";
-        }
+        var handler = InferenceServerSetupHandler.Instance;
+        if (handler == null)
+            return "The selected limit will apply when an AI mode starts.";
+        if (handler.apiMode)
+            return "API mode applies changes to new requests immediately.";
+        if (handler.remoteMode)
+            return "Remote mode applies changes immediately. The server must support the selected context.";
+        if (handler.noAIModelMode)
+            return "AI is disabled. The saved limit will apply when an AI mode starts.";
+        if (ReferenceEquals(localOwner, handler) || handler.modelLoaded)
+            return "Local Kobold reserves its context at startup. Restart Silverpine to change the active limit.";
+        return "The selected limit will apply when an AI mode starts.";
     }
 
-    internal static void PrepareInferenceServer(
-        InferenceServerSetupHandler handler)
+    internal static void PrepareInferenceServer(InferenceServerSetupHandler handler)
     {
-        effectiveMaximumContextTokens = maximumContextTokens.Value;
-        ApplyToGameDefinitions(handler);
+        mainContext ??= SynchronizationContext.Current;
+        if (!ReferenceEquals(localOwner, handler))
+        {
+            localOwner = null;
+            localMaximum = 0;
+        }
+        Synchronize(handler);
+    }
+
+    internal static void BeginLocalStartup(InferenceServerSetupHandler handler)
+    {
+        // StartLocalMode awaits setup and the first generation before setting
+        // modelLoaded. Freeze the budget before it can launch the process.
+        localOwner = handler;
+        localMaximum = ConfiguredMaximumContextTokens;
+        Synchronize(handler);
     }
 
     internal static void ApplyToGameDefinitions()
     {
-        try
-        {
-            InferenceServerSetupHandler? handler =
-                InferenceServerSetupHandler.Instance;
-            if (handler != null)
-                ApplyToGameDefinitions(handler);
-        }
-        catch (Exception exception)
-        {
-            log.LogWarning(
-                "Could not update Silverpine's model definitions yet: " +
-                exception.Message);
-        }
+        var handler = InferenceServerSetupHandler.Instance;
+        // Before Unity has installed its synchronization context a config
+        // watcher can only touch managed fields, including for null checks.
+        if (ReferenceEquals(handler, null)
+            || (Thread.CurrentThread.ManagedThreadId == mainThread && handler == null))
+            SetEffective(ConfiguredMaximumContextTokens);
+        else
+            Synchronize(handler);
     }
 
-    private static void ApplyToGameDefinitions(
-        InferenceServerSetupHandler handler)
+    internal static void Synchronize(InferenceServerSetupHandler handler)
     {
-        var definitions = new HashSet<LegacyJSON_ModelDefinition>();
-        Add(definitions, handler.gemma4SparseDefinition);
-        Add(definitions, handler.gemma4SparseQATDefinition);
-        Add(definitions, handler.gemma4DenseSmallDefinition);
-        Add(definitions, handler.gemma4DenseLargeDefinition);
-        Add(definitions, handler.debugQwenDefinition);
-        Add(definitions, handler.apiDefinition);
-        Add(definitions, handler.activeModelDefinition);
+        bool local = !handler.apiMode && !handler.remoteMode && !handler.noAIModelMode;
+        if (local && handler.modelLoaded && !ReferenceEquals(localOwner, handler))
+        {
+            // Late initialization must respect an already allocated cache.
+            localOwner = handler;
+            localMaximum = handler.activeModelDefinition?.maxContextLength
+                ?? Effective.MaximumContextTokens;
+        }
 
+        // Silverpine temporarily switches to API mode for a key test.
+        // Preserve the original local limit so returning restores it.
+        int maximum = local && ReferenceEquals(localOwner, handler)
+            ? localMaximum : ConfiguredMaximumContextTokens;
+        SetEffective(maximum);
+
+        void Apply(LegacyJSON_ModelDefinition? definition)
+        {
+            if (definition != null && definition.maxContextLength != maximum)
+                definition.maxContextLength = maximum;
+        }
+
+        Apply(handler.apiDefinition);
+        Apply(handler.activeModelDefinition);
+        if (handler.apiMode && ReferenceEquals(localOwner, handler))
+            return; // The temporary key test must not resize local definitions.
+        Apply(handler.gemma4SparseDefinition);
+        Apply(handler.gemma4SparseQATDefinition);
+        Apply(handler.gemma4DenseSmallDefinition);
+        Apply(handler.gemma4DenseLargeDefinition);
+        Apply(handler.debugQwenDefinition);
         if (handler.modelDefinitions != null)
-        {
-            foreach (LegacyJSON_ModelDefinition definition in
-                     handler.modelDefinitions)
-            {
-                Add(definitions, definition);
-            }
-        }
-
-        foreach (LegacyJSON_ModelDefinition definition in definitions)
-            definition.maxContextLength = effectiveMaximumContextTokens;
+            foreach (var definition in handler.modelDefinitions)
+                Apply(definition);
     }
 
-    private static void Add(
-        HashSet<LegacyJSON_ModelDefinition> definitions,
-        LegacyJSON_ModelDefinition? definition)
+    private static void SetEffective(int maximum)
     {
-        if (definition != null)
-            definitions.Add(definition);
+        if (effective.MaximumContextTokens != maximum)
+            effective = new ContextBudgetSnapshot(maximum);
     }
 
-    private static void OnMaximumContextChanged()
+    private static void OnMaximumContextChanged(object sender, EventArgs args)
     {
-        if (normalizingSetting)
+        if (updatingSetting)
             return;
-
-        NormalizeStoredSetting();
-        if (IsLoadedLocalServer())
+        // Config file watchers can raise this event outside Unity's thread.
+        if (mainContext != null && Thread.CurrentThread.ManagedThreadId != mainThread)
         {
-            log.LogWarning(
-                $"Saved a {maximumContextTokens.Value:N0}-token context. " +
-                "The running local Kobold server cannot resize its context " +
-                $"cache, so this session remains at " +
-                $"{effectiveMaximumContextTokens:N0}; restart required.");
+            mainContext.Post(_ => ApplyConfigChange(), null);
             return;
         }
-
-        effectiveMaximumContextTokens = maximumContextTokens.Value;
-        ApplyToGameDefinitions();
-        ContextBudgetSnapshot budget = Effective;
-        log.LogInfo(
-            $"Applied context budget: max {budget.MaximumContextTokens:N0}, " +
-            $"trigger {budget.PruneTriggerTokens:N0}, retain " +
-            $"{budget.RetainedHistoryTokens:N0}, summary batch " +
-            $"{budget.SummaryChunkTokens:N0} tokens.");
+        ApplyConfigChange();
     }
 
-    private static void NormalizeStoredSetting()
+    private static void ApplyConfigChange()
     {
         int normalized = Normalize(maximumContextTokens.Value);
-        if (normalized == maximumContextTokens.Value)
-            return;
-
-        normalizingSetting = true;
-        try
+        if (normalized != maximumContextTokens.Value)
         {
-            maximumContextTokens.Value = normalized;
+            updatingSetting = true;
+            try { maximumContextTokens.Value = normalized; }
+            catch (Exception error)
+            {
+                log.LogWarning("Could not persist the rounded context setting. " + error.Message);
+            }
+            finally { updatingSetting = false; }
         }
-        finally
-        {
-            normalizingSetting = false;
-        }
-    }
-
-    private static bool IsLoadedLocalServer()
-    {
-        try
-        {
-            InferenceServerSetupHandler? handler =
-                InferenceServerSetupHandler.Instance;
-            return handler != null
-                && handler.modelLoaded
-                && !handler.remoteMode
-                && !handler.apiMode;
-        }
-        catch
-        {
-            return false;
-        }
+        ApplyToGameDefinitions();
+        if (normalized != Effective.MaximumContextTokens)
+            log.LogInfo($"Local context remains at {Effective.MaximumContextTokens:N0} tokens until restart.");
     }
 
     private static int Normalize(int value)

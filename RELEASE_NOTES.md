@@ -1,3 +1,19 @@
+# Adaptive LLM Context 1.0.1
+
+- Reduced repeated prompt copying, memory formatting and token recounts for
+  long conversations. The context formulas and normal reply limit are unchanged.
+- Preserved the original request error when an async prompt or pruning step
+  fails. When the remaining history still matches, a failed or empty summary
+  restores the removed dialogue. A saved summary survives later failures.
+- Protected empty, marker-only and NPC-only histories during automatic pruning.
+- Kept local requests within the cache allocated at startup, including during
+  warmup and temporary API key tests. Remote limits still update immediately.
+- Separated the active limit from pending changes in the settings window.
+  Invalid input and failed saves leave the prior active limit in place.
+- Added offline checks against Silverpine 1.7.3, including Modding Tools
+  lifetime checks and optional integration checks. The UI and live model
+  behavior still need in-game verification.
+
 # Adaptive LLM Context 1.0.0
 
 Initial public release for Silverpine 1.7.3.
@@ -30,7 +46,7 @@ must remain installed once in its own shared folder.
 
 Larger local contexts can increase VRAM/RAM use and generation latency. API
 contexts may increase billed input tokens. Use a context supported by your
-model and backend; see README.md for configuration and memory considerations.
+model and backend. See README.md for configuration and memory considerations.
 
 ## Validation
 

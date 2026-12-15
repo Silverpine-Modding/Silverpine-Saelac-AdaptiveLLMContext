@@ -14,31 +14,30 @@ Created by Saelac and ChatGPT.
 - BepInEx 5
 - [Modding Tools](https://github.com/Silverpine-Modding/Silverpine-Saelac-Modding-Tools/releases/latest) 1.9.3 or newer
 
-Close Silverpine and extract the release ZIP into `BepInEx/plugins/`; it contains
-an `AdaptiveLLMContext` folder. Alternatively, install the standalone
-`AdaptiveLLMContext.dll` under
-`BepInEx/plugins/AdaptiveLLMContext/`. Keep the single shared
-`ModdingTools.dll` in its own existing plugin folder; do not copy it beside this
-plugin. Keep only one copy of this plugin, preserve your existing configuration,
-and restart Silverpine.
+Close Silverpine and extract the release ZIP into `BepInEx/plugins/`. You can
+also place the standalone DLL in `BepInEx/plugins/AdaptiveLLMContext/`. Keep
+only one copy of each plugin, leave the shared `ModdingTools.dll` in its own
+folder, and preserve your existing configuration. Restart Silverpine.
 
 ## Configuration
 
 Open **Adaptive LLM Context** from either the main-menu Modding Tools menu or
-the inventory **Mods** tab. The same setting is also stored in:
+the inventory **Mods** tab. Choose a preset or type a limit, review the
+calculated budget, then select **Apply**. The setting is stored in
 
 ```text
 BepInEx/config/renegadex.silverpine.adaptivellmcontext.cfg
 ```
 
 `MaximumContextTokens` defaults to `16384`, accepts `4096` through `32768`, and
-is normalized to 256-token steps. OpenRouter and remote-endpoint changes apply
-to new requests immediately. A running local Kobold server cannot resize its
-KV/context cache, so local GPU changes take effect after restarting Silverpine.
+rounds to the nearest 256 tokens. OpenRouter and remote endpoints use the new
+limit for subsequent requests. Silverpine reserves local Kobold's cache during
+startup. Changes made during or after local startup take effect on restart.
+The settings window shows both the active limit and any pending limit.
 
 ## Derived budget
 
-Only the maximum context is configurable. The plugin calculates the rest:
+The plugin derives each budget from the selected maximum.
 
 ```text
 response headroom = clamp(round256(max / 16), 512, 2048)
@@ -48,7 +47,7 @@ retention target   = max(2048, pruning trigger - summary batch)
 advanced memories = max * 75 / 256 characters
 ```
 
-At the default 16K setting this produces:
+The default 16K setting gives the following budget.
 
 | Budget | Tokens/characters |
 |---|---:|
@@ -60,27 +59,35 @@ At the default 16K setting this produces:
 | Advanced-memory allowance | 4,800 characters |
 
 The retention target covers the complete input prompt, including dialogue,
-character information, instructions, and memories. It is not a dialogue-only
-allowance. The summary batch is nominal: Silverpine removes complete dialogue
-messages, and prompt overshoot, message boundaries, and its minimum-history
-rules can change how much is removed. Explicit full-history clears still use
-the base game's full-clear behavior.
+character information, instructions, and memories. Silverpine removes whole
+messages, so the amount summarized depends on the size of the last message,
+the next valid start of a conversation, and the minimum history the game
+keeps. A full-history clear can summarize a larger batch. In API mode,
+Silverpine estimates prompt tokens by dividing the character count by 4.3.
+The provider's actual count can differ.
 
-Silverpine's normal generation maximum remains 512 tokens. The larger response
-headroom at large contexts provides safety for special generation paths while
-preventing prompt history from filling the complete model window.
+The base game allows up to 512 tokens per normal NPC reply. Response headroom
+sets when pruning starts. NPC Response Multiplier can raise the reply limit
+and adjust headroom and retention after the values shown in the preview.
 
 ## Behavior and compatibility
 
 - All built-in local definitions, the API definition, debug Qwen, and loaded
   model definitions receive the selected effective maximum.
-- New `GenParams` objects receive the same effective context.
+- Normal generation requests use the effective context. The demo server
+  connectivity test keeps its own request settings.
 - The local Kobold process starts with the selected context through the base
   game's existing `--contextsize` argument.
 - The fixed 3,400-token post-pruning ceiling is replaced by the derived
   retention target.
-- Silverpine's existing dialogue-summary and knowledge-extraction code remains
-  responsible for creating memories.
+- Silverpine still writes the summary and extracts knowledge. If a prompt,
+  token count or summary fails before the summary is saved, the plugin
+  restores the removed messages and scene markers when the remaining list
+  still matches. It leaves concurrent edits alone and propagates the error.
+  A later knowledge-extraction failure keeps the saved summary.
+- Empty histories, scene markers alone and histories with no safe next
+  player or system line can leave the prompt above target. The plugin keeps
+  the remaining exchange in those cases.
 - The plugin deliberately stops at 32K. Larger windows need broader prompt and
   hierarchical-memory changes and can impose very large local KV-cache costs.
 
@@ -96,6 +103,13 @@ destroyed.
 
 ## Memory and performance
 
+The plugin copies dialogue and action lists directly for each prompt. It
+skips memory combinations whose text alone exceeds the character allowance.
+Silverpine still groups the remaining memories by time and checks the final
+length. During pruning, token counts run only at positions where the retained
+dialogue can start. Summary transcripts use a text buffer to avoid repeatedly
+copying the entire conversation.
+
 Increasing local context can increase VRAM or system RAM use and prompt
 processing time. GPU offload and backend settings determine where the extra
 cache is stored. Silverpine enables sliding-window attention for its built-in
@@ -107,21 +121,32 @@ latency. Remote servers must be configured to accept the selected context.
 ## Building
 
 With the repository at `<Silverpine>/Plugin Development/AdaptiveLLMContext`,
-run from this directory:
+build from that directory with
 
 ```powershell
 dotnet build AdaptiveLLMContext.csproj -c Release
 ```
 
 The release DLL is written to `bin/Release/AdaptiveLLMContext.dll`.
-For a checkout elsewhere, provide your game installation directory:
+For a checkout elsewhere, supply the game installation directory with
 
 ```powershell
 dotnet build AdaptiveLLMContext.csproj -c Release -p:GameDir="C:\Games\Silverpine"
 ```
 
-Game, Unity, BepInEx, and Modding Tools assemblies are local build references
-and are not bundled with this plugin. Release validation includes compilation
-and inspection of the Harmony target patterns in Silverpine 1.7.3. In-game
-dialogue quality and memory consumption have not been benchmarked for this
-release.
+Game, Unity, BepInEx, and Modding Tools assemblies are local build references.
+
+## Offline verification
+
+Run `.\Verify.ps1` on Windows with the .NET 9 SDK and .NET Framework 4.8
+reference assemblies available. For another checkout, pass `-GameDir` with the
+Silverpine installation path. The script builds the plugin and runs the
+checks under the game's Mono runtime. It uses temporary configuration files
+and simulated model responses. It checks the installed NPC Response Multiplier
+and Local LLM Endpoint integrations when present.
+
+The checks compare dialogue snapshots, pruning decisions, transcripts and
+memory text with Silverpine's behavior and exercise failures across async
+requests. Timings cover individual operations on synthetic data. Live
+generation speed, roleplay quality, GPU memory use and the on-screen layout
+require an in-game session.

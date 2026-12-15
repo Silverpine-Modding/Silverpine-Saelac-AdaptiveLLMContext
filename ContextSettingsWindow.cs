@@ -16,73 +16,101 @@ internal sealed class ContextSettingsWindow : ModToolBehaviour
     private string maximumContextText = "";
     private string status = "";
     private bool open;
+    private Vector2 scroll;
+    private ContextBudgetSnapshot? preview;
+    private string previewError = "";
+    private readonly string[] values = new string[6];
+    private string activeText = "";
+    private int activeMaximum, savedMaximum;
+    private static readonly string RangeHint =
+        $"Enter {ContextBudget.MinimumMaximumContextTokens:N0}–" +
+        $"{ContextBudget.MaximumMaximumContextTokens:N0} in {ContextBudget.TokenQuantum}-token steps.";
 
     internal static void Open(ModToolSession session)
     {
-        if (instance != null)
-            instance.Close();
-
-        GameObject root = new("Adaptive LLM Context IMGUI");
-        instance = root.AddComponent<ContextSettingsWindow>();
-        instance.AttachSession(session);
-        instance.maximumContextText =
-            ContextBudget.ConfiguredMaximumContextTokens.ToString(
-                CultureInfo.InvariantCulture);
-        instance.open = true;
+        GameObject? root = null;
+        try
+        {
+            if (session.IsClosed) return;
+            if (instance != null)
+            {
+                if (ReferenceEquals(instance.FrameworkSession, session)) return;
+                instance.Close();
+            }
+            root = new GameObject("Adaptive LLM Context IMGUI");
+            var window = root.AddComponent<ContextSettingsWindow>();
+            window.SetText(ContextBudget.ConfiguredMaximumContextTokens.ToString(
+                CultureInfo.InvariantCulture));
+            window.open = true;
+            instance = window;
+            window.AttachSession(session);
+        }
+        catch
+        {
+            if (root != null) Destroy(root);
+            session.Close();
+            throw;
+        }
     }
 
     private void Update()
     {
-        if (open && Input.GetKeyDown(KeyCode.Escape))
+        if (open && (FrameworkSession == null || FrameworkSession.IsClosed
+            || Input.GetKeyDown(KeyCode.Escape)))
             Close();
     }
 
     private void OnGUI()
     {
-        if (!open)
+        if (!open || FrameworkSession == null || FrameworkSession.IsClosed)
             return;
 
+        using ModGuiScope scope = ModGui.BeginScaled(DesignWidth, DesignHeight);
         GUI.enabled = true;
-        GUI.color = Color.white;
+        GUI.contentColor = Color.white;
         GUI.backgroundColor = Color.white;
         GUI.depth = -1000;
-
-        using ModGuiScope scope = ModGui.BeginScaled(
-            DesignWidth,
-            DesignHeight);
-        Color oldColor = GUI.color;
         GUI.color = new Color(0.055f, 0.045f, 0.075f, 0.995f);
         GUI.DrawTexture(
             new Rect(0f, 0f, DesignWidth, DesignHeight),
             Texture2D.whiteTexture);
-        GUI.color = oldColor;
+        GUI.color = Color.white;
 
         GUILayout.BeginArea(new Rect(390f, 90f, 1140f, 900f));
         DrawHeader();
         GUILayout.Space(14f);
+        scroll = GUILayout.BeginScrollView(scroll, GUILayout.ExpandHeight(true));
         GUILayout.Label(
             "Choose the combined prompt-and-response context. Every other " +
-            "budget is calculated from this value; Silverpine's normal " +
-            "512-token response maximum is unchanged.",
+            "budget is calculated from this value. The base game allows " +
+            "512 tokens per reply. Other mods can adjust that limit.",
             GUI.skin.box,
             GUILayout.MinHeight(72f));
         GUILayout.Label(
             ContextBudget.GetRuntimeModeDescription(),
             GUI.skin.box,
             GUILayout.MinHeight(58f));
+        if (activeMaximum != ContextBudget.Effective.MaximumContextTokens
+            || savedMaximum != ContextBudget.ConfiguredMaximumContextTokens)
+        {
+            activeMaximum = ContextBudget.Effective.MaximumContextTokens;
+            savedMaximum = ContextBudget.ConfiguredMaximumContextTokens;
+            activeText = activeMaximum == savedMaximum
+                ? $"{activeMaximum:N0} tokens active"
+                : $"{activeMaximum:N0} tokens active. {savedMaximum:N0} saved for restart.";
+        }
+        GUILayout.Label(activeText);
 
         GUILayout.Space(18f);
         GUILayout.BeginVertical(GUI.skin.box);
         GUILayout.Label("Maximum context tokens");
         GUI.SetNextControlName("AdaptiveLLMContext.MaximumContextTokens");
-        maximumContextText = GUILayout.TextField(
+        string edited = GUILayout.TextField(
             maximumContextText,
             12,
             GUILayout.Height(54f));
-        GUILayout.Label(
-            $"Allowed: {ContextBudget.MinimumMaximumContextTokens:N0}–" +
-            $"{ContextBudget.MaximumMaximumContextTokens:N0}; values are " +
-            $"rounded to {ContextBudget.TokenQuantum}-token steps.");
+        if (edited != maximumContextText) SetText(edited);
+        GUILayout.Label(RangeHint);
 
         GUILayout.BeginHorizontal();
         DrawPresetButton("8K", 8192);
@@ -94,36 +122,31 @@ internal sealed class ContextSettingsWindow : ModToolBehaviour
         GUILayout.EndVertical();
 
         GUILayout.Space(14f);
-        bool valid = ContextBudget.TryCreatePreview(
-            maximumContextText,
-            out ContextBudgetSnapshot preview,
-            out string previewError);
-        if (valid)
-            DrawBudget(preview);
+        if (preview != null)
+            DrawBudget();
         else
             GUILayout.Label(previewError, GUI.skin.box, GUILayout.Height(54f));
 
-        GUILayout.FlexibleSpace();
+        GUILayout.EndScrollView();
+        GUILayout.Space(12f);
         GUILayout.BeginHorizontal(GUI.skin.box);
         if (GUILayout.Button("Reset to 16K", GUILayout.Width(170f)))
         {
-            maximumContextText =
-                ContextBudget.DefaultMaximumContextTokens.ToString(
-                    CultureInfo.InvariantCulture);
+            SetText(ContextBudget.DefaultMaximumContextTokens.ToString(
+                CultureInfo.InvariantCulture));
             status = "Default value loaded. Choose Apply to save it.";
         }
         GUILayout.FlexibleSpace();
         bool previousEnabled = GUI.enabled;
-        GUI.enabled = valid;
-        if (GUILayout.Button("Apply", GUILayout.Width(140f)))
+        GUI.enabled = preview != null;
+        if (GUILayout.Button("Apply", GUILayout.Width(140f)) && preview != null)
             Apply(preview.MaximumContextTokens);
         GUI.enabled = previousEnabled;
         if (GUILayout.Button("Close", GUILayout.Width(120f)))
             Close();
         GUILayout.EndHorizontal();
 
-        if (!string.IsNullOrWhiteSpace(status))
-            GUILayout.Label(status, GUI.skin.box, GUILayout.MinHeight(54f));
+        GUILayout.Label(status, GUI.skin.box, GUILayout.MinHeight(54f));
         GUILayout.EndArea();
     }
 
@@ -140,50 +163,69 @@ internal sealed class ContextSettingsWindow : ModToolBehaviour
     {
         if (GUILayout.Button(label, GUILayout.Height(48f)))
         {
-            maximumContextText = value.ToString(CultureInfo.InvariantCulture);
+            SetText(value.ToString(CultureInfo.InvariantCulture));
             status = "Preset loaded. Choose Apply to save it.";
         }
     }
 
-    private static void DrawBudget(ContextBudgetSnapshot budget)
+    private void SetText(string text)
+    {
+        maximumContextText = text;
+        status = "";
+        if (!ContextBudget.TryCreatePreview(text, out var next, out previewError))
+        {
+            preview = null;
+            return;
+        }
+        if (preview?.MaximumContextTokens == next.MaximumContextTokens) return;
+        preview = next;
+        values[0] = next.MaximumContextTokens.ToString("N0");
+        values[1] = next.ResponseReserveTokens.ToString("N0");
+        values[2] = next.PruneTriggerTokens.ToString("N0");
+        values[3] = next.RetainedHistoryTokens.ToString("N0");
+        values[4] = next.SummaryChunkTokens.ToString("N0");
+        values[5] = next.AdvancedMemoryCharacterBudget.ToString("N0");
+    }
+
+    private void DrawBudget()
     {
         GUILayout.BeginVertical(GUI.skin.box);
-        GUILayout.Label("Derived context budget");
+        GUILayout.Label("Budget preview before adjustments from other mods");
         DrawBudgetRow(
             "Maximum context",
-            budget.MaximumContextTokens,
+            values[0],
             "Combined prompt and possible response");
         DrawBudgetRow(
             "Response headroom",
-            budget.ResponseReserveTokens,
+            values[1],
             "Reserved before pruning begins");
         DrawBudgetRow(
             "Pruning trigger",
-            budget.PruneTriggerTokens,
+            values[2],
             "Compression begins above this prompt size");
         DrawBudgetRow(
             "Post-pruning prompt target",
-            budget.RetainedHistoryTokens,
+            values[3],
             "Includes dialogue, character context, and memories");
         DrawBudgetRow(
             "Nominal summary batch",
-            budget.SummaryChunkTokens,
-            "Old dialogue summarized per pruning pass");
+            values[4],
+            "Approximate amount removed during normal pruning");
         DrawBudgetRow(
             "Advanced-memory allowance",
-            budget.AdvancedMemoryCharacterBudget,
+            values[5],
             "Characters, matching Silverpine's existing formula");
         GUILayout.EndVertical();
     }
 
     private static void DrawBudgetRow(
         string label,
-        int value,
+        string value,
         string explanation)
     {
         GUILayout.BeginHorizontal();
         GUILayout.Label(label, GUILayout.Width(310f));
-        GUILayout.Label(value.ToString("N0"), GUILayout.Width(150f));
+        GUILayout.Label(value, GUILayout.Width(150f));
         GUILayout.Label(explanation);
         GUILayout.EndHorizontal();
     }
@@ -192,9 +234,8 @@ internal sealed class ContextSettingsWindow : ModToolBehaviour
     {
         if (ContextBudget.TrySetMaximumContext(value, out string message))
         {
-            maximumContextText =
-                ContextBudget.ConfiguredMaximumContextTokens.ToString(
-                    CultureInfo.InvariantCulture);
+            SetText(ContextBudget.ConfiguredMaximumContextTokens.ToString(
+                CultureInfo.InvariantCulture));
         }
 
         status = message;
@@ -206,12 +247,22 @@ internal sealed class ContextSettingsWindow : ModToolBehaviour
             return;
 
         open = false;
-        ReleaseSession();
-        Destroy(gameObject);
+        try { ReleaseSession(); }
+        finally { Destroy(gameObject); }
+    }
+
+    protected override void OnDisable()
+    {
+        bool wasOpen = open && FrameworkSession != null;
+        open = false;
+        if (ReferenceEquals(instance, this)) instance = null;
+        try { base.OnDisable(); }
+        finally { if (wasOpen) Destroy(gameObject); }
     }
 
     protected override void OnDestroy()
     {
+        open = false;
         if (ReferenceEquals(instance, this))
             instance = null;
         base.OnDestroy();

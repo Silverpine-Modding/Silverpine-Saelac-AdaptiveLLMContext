@@ -21,6 +21,20 @@ internal static class InferenceServerContextPatch
     }
 }
 
+[HarmonyPatch(typeof(InferenceServerSetupHandler), "StartLocalMode")]
+internal static class LocalStartupPatch
+{
+    private static void Prefix(InferenceServerSetupHandler __instance) =>
+        ContextBudget.BeginLocalStartup(__instance);
+}
+
+[HarmonyPatch(typeof(InferenceServerSetupHandler), "SetInstructFormat")]
+internal static class ModeChangePatch
+{
+    private static void Postfix(InferenceServerSetupHandler __instance) =>
+        ContextBudget.Synchronize(__instance);
+}
+
 [HarmonyPatch(
     typeof(GenParams),
     MethodType.Constructor,
@@ -29,8 +43,11 @@ internal static class InferenceServerContextPatch
     typeof(bool))]
 internal static class GenerationContextPatch
 {
-    private static void Postfix(GenParams __instance)
+    internal static void Postfix(GenParams __instance, bool __2)
     {
+        // The demo-server connectivity probe explicitly opts out of model defaults.
+        if (__2)
+            return;
         __instance.max_context_length =
             ContextBudget.Effective.MaximumContextTokens;
     }
@@ -48,23 +65,42 @@ internal static class CompressionTriggerPatch
             typeof(ContextBudget),
             nameof(ContextBudget.GetResponseReserveTokens));
 
-    private static MethodBase TargetMethod()
+    private static MethodBase TargetMethod() => AsyncBody("CheckMemoryCompression");
+
+    internal static MethodInfo AsyncBody(string method)
     {
-        MethodInfo checkMemoryCompression = AccessTools.Method(
-            typeof(NeuralNPC),
-            "CheckMemoryCompression");
-        AsyncStateMachineAttribute? stateMachine = checkMemoryCompression
-            .GetCustomAttribute<AsyncStateMachineAttribute>();
+        AsyncStateMachineAttribute? stateMachine = AccessTools.Method(
+            typeof(NeuralNPC), method)?.GetCustomAttribute<AsyncStateMachineAttribute>();
         if (stateMachine == null)
         {
             throw new MissingMethodException(
-                "Could not find NeuralNPC.CheckMemoryCompression's async " +
-                "state machine.");
+                $"Could not find the async state machine for NeuralNPC.{method}.");
         }
 
         return AccessTools.Method(stateMachine.StateMachineType, "MoveNext")
             ?? throw new MissingMethodException(
-                "Could not find NeuralNPC.CheckMemoryCompression.MoveNext.");
+                $"Could not find NeuralNPC.{method}.MoveNext.");
+    }
+
+    internal static CodeInstruction PreserveFaultExit(List<CodeInstruction> code, Type builder)
+    {
+        var setException = AccessTools.Method(builder, nameof(AsyncTaskMethodBuilder.SetException));
+        var failed = code.Single(i => i.Calls(setException));
+        int exit = code.IndexOf(failed) + 1;
+        var leave = code[exit];
+        if ((leave.opcode != OpCodes.Leave && leave.opcode != OpCodes.Leave_S)
+            || !(leave.operand is Label))
+            throw new InvalidOperationException("Unexpected async fault exit.");
+
+        // Silverpine's HarmonyX omits a leave on or immediately before an
+        // exception boundary. Its implicit exit would then reach SetResult
+        // after SetException. Keep the compiler's jump to ret inside the catch.
+        if (leave.blocks.Any(b => b.blockType == ExceptionBlockType.EndExceptionBlock))
+        {
+            code.Insert(exit + 1, new CodeInstruction(OpCodes.Nop));
+            code.Insert(exit + 2, new CodeInstruction(OpCodes.Nop).MoveBlocksFrom(leave));
+        }
+        return failed;
     }
 
     private static IEnumerable<CodeInstruction> Transpiler(
@@ -79,9 +115,7 @@ internal static class CompressionTriggerPatch
                 $"found {replacements}.");
         }
 
-        Plugin.Log.LogInfo(
-            "Installed the formula-derived context pruning trigger.");
-        return code;
+        return Pruning.PatchLoop(code);
     }
 
     internal static int ReplaceReserveConstants(List<CodeInstruction> code)
@@ -144,24 +178,9 @@ internal static class CompressionDebugDisplayPatch
 
     internal static MethodInfo FindCompilerGeneratedMethod(string prefix)
     {
-        foreach (Type nestedType in typeof(NeuralNPC).GetNestedTypes(
-                     BindingFlags.Public | BindingFlags.NonPublic))
-        {
-            MethodInfo? method = nestedType.GetMethods(
-                    BindingFlags.Instance
-                    | BindingFlags.Static
-                    | BindingFlags.Public
-                    | BindingFlags.NonPublic)
-                .FirstOrDefault(candidate =>
-                    candidate.Name.StartsWith(
-                        prefix,
-                        StringComparison.Ordinal));
-            if (method != null)
-                return method;
-        }
-
-        throw new MissingMethodException(
-            "Could not find compiler-generated method " + prefix + ".");
+        return typeof(NeuralNPC).GetNestedTypes(AccessTools.all)
+            .SelectMany(type => type.GetMethods(AccessTools.allDeclared))
+            .Single(candidate => candidate.Name.StartsWith(prefix, StringComparison.Ordinal));
     }
 }
 
@@ -185,27 +204,17 @@ internal static class RetainedHistoryTargetPatch
     private static IEnumerable<CodeInstruction> Transpiler(
         IEnumerable<CodeInstruction> instructions)
     {
-        int replacements = 0;
-        foreach (CodeInstruction instruction in instructions)
-        {
-            if (instruction.Calls(VanillaMin))
-            {
-                instruction.operand = TargetResolver;
-                replacements++;
-            }
+        var code = instructions.ToList();
+        int index = code.FindIndex(i => i.Calls(VanillaMin));
+        if (index < 7 || !code[index - 7].LoadsConstant(3400f)
+            || !code[index - 4].LoadsField(AccessTools.Field(
+                typeof(LegacyJSON_ModelDefinition), "maxContextLength"))
+            || !code[index - 2].LoadsConstant(75f / 128f)
+            || code[index - 1].opcode != OpCodes.Mul
+            || code.Count(i => i.Calls(VanillaMin)) != 1)
+            throw new InvalidOperationException("Unexpected Silverpine retention formula.");
 
-            yield return instruction;
-        }
-
-        if (replacements != 1)
-        {
-            throw new InvalidOperationException(
-                "Expected one retained-history target calculation, but " +
-                $"found {replacements}.");
-        }
-
-        Plugin.Log.LogInfo(
-            "Replaced Silverpine's fixed 3,400-token pruning ceiling with " +
-            "the adaptive retention target.");
+        code[index].operand = TargetResolver;
+        return Pruning.PatchValidation(code);
     }
 }
